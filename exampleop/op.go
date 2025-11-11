@@ -44,6 +44,15 @@ func SetupServer(issuer string, keyk string, storage Storage, logger *slog.Logge
 		}),
 	))
 
+	router.Get("/health", func(w http.ResponseWriter, r *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(http.StatusOK)
+    json.NewEncoder(w).Encode(map[string]string{
+        "status": "healthy",
+        "timestamp": time.Now().UTC().Format(time.RFC3339),
+    })
+})
+
 	// for simplicity, we provide a very small default page for users who have signed out
 	router.HandleFunc(pathLoggedOut, func(w http.ResponseWriter, req *http.Request) {
 		w.Write([]byte("signed out successfully"))
