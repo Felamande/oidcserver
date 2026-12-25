@@ -1,72 +1,92 @@
 package main
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"fmt"
+	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/Felamande/oidcserver/config"
-	"github.com/Felamande/oidcserver/exampleop"
+	"github.com/Felamande/oidcserver/server"
 	"github.com/Felamande/oidcserver/storage"
 )
 
-func getUserStore(cfg *config.Config) (storage.UserStore, error) {
-	if cfg.UsersFile == "" {
-		return storage.NewUserStore(fmt.Sprintf("http://localhost:%s/", cfg.Port)), nil
+func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		AddSource: true,
+		Level:     slog.LevelInfo,
+	}))
+	if err := run(logger); err != nil {
+		logger.Error("server failed", "error", err)
+		os.Exit(1)
 	}
-	return storage.StoreFromFile(cfg.UsersFile)
 }
 
-func main() {
-	cfg := config.FromEnvVars(&config.Config{Port: "9998"})
-	logger := slog.New(
-		slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-			AddSource: true,
-			Level:     slog.LevelDebug,
-		}),
-	)
-
-	//which gives us the issuer: http://localhost:9998/
-	// issuer := fmt.Sprintf("http://localhost:%s/", cfg.Port)
-	issuer := os.Getenv("ISSUER")
-	if issuer == "" {
-		issuer = fmt.Sprintf("http://localhost:%s/", cfg.Port)
-	}
-
-	storage.RegisterClients(
-		storage.WebClient(os.Getenv("CLIENT_ID"), os.Getenv("CLIENT_SECRET"), cfg.RedirectURI...),
-	)
-
-	// the OpenIDProvider interface needs a Storage interface handling various checks and state manipulations
-	// this might be the layer for accessing your database
-	// in this example it will be handled in-memory
-	store, err := getUserStore(cfg)
+func run(logger *slog.Logger) error {
+	cfg, err := config.LoadFromEnv()
 	if err != nil {
-		logger.Error("cannot create UserStore", "error", err)
-		os.Exit(1)
+		return err
 	}
-	storage := storage.NewStorage(store)
-	// generate random key
-	key := make([]byte, 32)
-	_, err = rand.Read(key)
+	keys, err := config.LoadKeys(cfg)
 	if err != nil {
-		logger.Error("cannot generate random key", "error", err)
-		os.Exit(1)
+		return err
 	}
-	keyStr := hex.EncodeToString(key)
 
-	router := exampleop.SetupServer(issuer, keyStr, storage, logger, false)
-
-	server := &http.Server{
-		Addr:    ":" + cfg.Port,
-		Handler: router,
+	userStore, err := storage.NewFixedUserStore(*cfg.User)
+	if err != nil {
+		return err
 	}
-	logger.Info("server listening, press ctrl+c to stop", "addr", issuer)
-	if server.ListenAndServe() != http.ErrServerClosed {
-		logger.Error("server terminated", "error", err)
-		os.Exit(1)
+	clients, err := storage.NewClients(cfg)
+	if err != nil {
+		return err
+	}
+	store, err := storage.NewStorage(userStore, clients, keys.SigningKey, keys.KeyID)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	router, err := server.SetupServer(cfg.Issuer, keys.CryptoKey, keys.CookieKey, store, logger)
+	if err != nil {
+		return err
+	}
+
+	httpServer := &http.Server{
+		Addr:              cfg.ListenAddr(),
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("server listening", "issuer", cfg.Issuer, "addr", cfg.ListenAddr())
+		errCh <- httpServer.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		logger.Info("shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			_ = httpServer.Close()
+			return err
+		}
+		return nil
 	}
 }

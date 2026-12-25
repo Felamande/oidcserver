@@ -1,102 +1,97 @@
 package storage
 
 import (
-	"crypto/rsa"
-	"encoding/json"
-	"os"
-	"strings"
+	"errors"
 
-	"golang.org/x/text/language"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/Felamande/oidcserver/config"
 )
 
+// User is the single fixed OIDC user.
 type User struct {
-	ID                string
-	Username          string
-	Password          string
-	FirstName         string
-	LastName          string
-	Email             string
-	EmailVerified     bool
-	Phone             string
-	PhoneVerified     bool
-	PreferredLanguage language.Tag
-	IsAdmin           bool
+	ID            string
+	Username      string
+	Email         string
+	EmailVerified bool
+	Name          string
+	GivenName     string
+	FamilyName    string
+	Locale        string
+	Groups        []string
+	PasswordHash  string
 }
 
-type Service struct {
-	keys map[string]*rsa.PublicKey
-}
-
+// UserStore exposes exactly one configured user.
 type UserStore interface {
-	GetUserByID(string) *User
-	GetUserByUsername(string) *User
-	ExampleClientID() string
+	GetUserByID(id string) *User
+	GetUserByUsername(username string) *User
+	CheckPassword(username, password string) bool
+	ConfiguredUser() *User
 }
 
-type userStore struct {
-	users map[string]*User
+// FixedUserStore is the single-user implementation of UserStore.
+type FixedUserStore struct {
+	user User
 }
 
-func StoreFromFile(path string) (UserStore, error) {
-	users := map[string]*User{}
-	data, err := os.ReadFile(path)
-	if err != nil {
+// NewFixedUserStore builds the single-user store from validated config.
+func NewFixedUserStore(cfg config.UserConfig) (*FixedUserStore, error) {
+	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(data, &users); err != nil {
-		return nil, err
-	}
-	return userStore{users}, nil
-}
-
-func NewUserStore(issuer string) UserStore {
-	hostname := strings.Split(strings.Split(issuer, "://")[1], ":")[0]
-	return userStore{
-		users: map[string]*User{
-			"id1": {
-				ID:                "id1",
-				Username:          "test-user@" + hostname,
-				Password:          "verysecure",
-				FirstName:         "Test",
-				LastName:          "User",
-				Email:             "test-user@zitadel.ch",
-				EmailVerified:     true,
-				Phone:             "",
-				PhoneVerified:     false,
-				PreferredLanguage: language.German,
-				IsAdmin:           true,
-			},
-			"id2": {
-				ID:                "id2",
-				Username:          "test-user2",
-				Password:          "verysecure",
-				FirstName:         "Test",
-				LastName:          "User2",
-				Email:             "test-user2@zitadel.ch",
-				EmailVerified:     true,
-				Phone:             "",
-				PhoneVerified:     false,
-				PreferredLanguage: language.German,
-				IsAdmin:           false,
-			},
+	return &FixedUserStore{
+		user: User{
+			ID:            cfg.Sub,
+			Username:      cfg.Username,
+			Email:         cfg.Email,
+			EmailVerified: cfg.EmailVerified,
+			Name:          cfg.Name,
+			GivenName:     cfg.GivenName,
+			FamilyName:    cfg.FamilyName,
+			Locale:        cfg.Locale,
+			Groups:        append([]string(nil), cfg.Groups...),
+			PasswordHash:  cfg.PasswordHash,
 		},
+	}, nil
+}
+
+func cloneUser(u User) *User {
+	u.Groups = append([]string(nil), u.Groups...)
+	return &u
+}
+
+// GetUserByID returns the configured user only when id matches its sub.
+func (s *FixedUserStore) GetUserByID(id string) *User {
+	if s == nil || id == "" || id != s.user.ID {
+		return nil
 	}
+	return cloneUser(s.user)
 }
 
-// ExampleClientID is only used in the example server
-func (u userStore) ExampleClientID() string {
-	return "service"
-}
-
-func (u userStore) GetUserByID(id string) *User {
-	return u.users[id]
-}
-
-func (u userStore) GetUserByUsername(username string) *User {
-	for _, user := range u.users {
-		if user.Username == username {
-			return user
-		}
+// GetUserByUsername returns the configured user only when username matches.
+func (s *FixedUserStore) GetUserByUsername(username string) *User {
+	if s == nil || username == "" || username != s.user.Username {
+		return nil
 	}
-	return nil
+	return cloneUser(s.user)
 }
+
+// ConfiguredUser returns a copy of the single configured user.
+func (s *FixedUserStore) ConfiguredUser() *User {
+	if s == nil {
+		return nil
+	}
+	return cloneUser(s.user)
+}
+
+// CheckPassword verifies the username and password against the configured
+// fixed user using the persisted bcrypt hash.
+func (s *FixedUserStore) CheckPassword(username, password string) bool {
+	if s == nil || username == "" || password == "" || username != s.user.Username {
+		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(s.user.PasswordHash), []byte(password)) == nil
+}
+
+var errInvalidCredentials = errors.New("invalid credentials")

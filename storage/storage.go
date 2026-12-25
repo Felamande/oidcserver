@@ -2,53 +2,67 @@ package storage
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"errors"
 	"fmt"
-	"math/big"
-	"strings"
+	"net/url"
+	"sort"
 	"sync"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/text/language"
 
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 	"github.com/zitadel/oidc/v3/pkg/op"
+
+	"github.com/Felamande/oidcserver/config"
 )
 
-// serviceKey1 is a public key which will be used for the JWT Profile Authorization Grant
-// the corresponding private key is in the service-key1.json (for demonstration purposes)
-var serviceKey1 = &rsa.PublicKey{
-	N: func() *big.Int {
-		n, _ := new(big.Int).SetString("00f6d44fb5f34ac2033a75e73cb65ff24e6181edc58845e75a560ac21378284977bb055b1a75b714874e2a2641806205681c09abec76efd52cf40984edcf4c8ca09717355d11ac338f280d3e4c905b00543bdb8ee5a417496cb50cb0e29afc5a0d0471fd5a2fa625bd5281f61e6b02067d4fe7a5349eeae6d6a4300bcd86eef331", 16)
-		return n
-	}(),
-	E: 65537,
-}
+const (
+	// AuthRequestTTL is the login-flow authorization request lifetime.
+	AuthRequestTTL = 10 * time.Minute
+	// AuthCodeTTL is the authorization code lifetime.
+	AuthCodeTTL = 60 * time.Second
+	// AccessTokenTTL is the opaque access token lifetime.
+	AccessTokenTTL = 5 * time.Minute
+	// DefaultCleanupInterval is how often expired in-memory state is purged.
+	DefaultCleanupInterval = time.Minute
+)
 
 var (
-	_ op.Storage                  = &Storage{}
-	_ op.ClientCredentialsStorage = &Storage{}
+	_ op.Storage = (*Storage)(nil)
+
+	errInvalidAuthRequest = errors.New("invalid or expired login request")
+	errRequestNotFound    = errors.New("request not found")
+	errCodeInvalid        = errors.New("code invalid or expired")
+	errTokenInvalid       = errors.New("token is invalid or has expired")
 )
 
-// storage implements the op.Storage interface
-// typically you would implement this as a layer on top of your database
-// for simplicity this example keeps everything in-memory
+type authCode struct {
+	requestID string
+	expiresAt time.Time
+}
+
+// Storage is the in-memory op.Storage implementation supporting only the
+// authorization code flow with mandatory PKCE S256.
 type Storage struct {
-	lock          sync.Mutex
-	authRequests  map[string]*AuthRequest
-	codes         map[string]string
-	tokens        map[string]*Token
-	clients       map[string]*Client
-	userStore     UserStore
-	services      map[string]Service
-	refreshTokens map[string]*RefreshToken
-	signingKey    signingKey
-	deviceCodes   map[string]deviceAuthorizationEntry
-	userCodes     map[string]string
-	serviceUsers  map[string]*Client
+	mu             sync.Mutex
+	authRequests   map[string]*AuthRequest
+	codes          map[string]authCode
+	tokens         map[string]*Token
+	clients        map[string]*Client
+	userStore      UserStore
+	signingKey     *signingKey
+	now            func() time.Time
+	authRequestTTL time.Duration
+	codeTTL        time.Duration
+	accessTokenTTL time.Duration
+	stop           chan struct{}
+	closeOnce      sync.Once
 }
 
 type signingKey struct {
@@ -57,596 +71,595 @@ type signingKey struct {
 	key       *rsa.PrivateKey
 }
 
-func (s *signingKey) SignatureAlgorithm() jose.SignatureAlgorithm {
-	return s.algorithm
-}
+func (s *signingKey) SignatureAlgorithm() jose.SignatureAlgorithm { return s.algorithm }
 
-func (s *signingKey) Key() any {
-	return s.key
-}
+func (s *signingKey) Key() any { return s.key }
 
-func (s *signingKey) ID() string {
-	return s.id
-}
+func (s *signingKey) ID() string { return s.id }
 
 type publicKey struct {
 	signingKey
 }
 
-func (s *publicKey) ID() string {
-	return s.id
-}
+func (s *publicKey) ID() string { return s.id }
 
-func (s *publicKey) Algorithm() jose.SignatureAlgorithm {
-	return s.algorithm
-}
+func (s *publicKey) Algorithm() jose.SignatureAlgorithm { return s.algorithm }
 
-func (s *publicKey) Use() string {
-	return "sig"
-}
+func (s *publicKey) Use() string { return "sig" }
 
-func (s *publicKey) Key() any {
-	return &s.key.PublicKey
-}
+func (s *publicKey) Key() any { return &s.key.PublicKey }
 
-func NewStorage(userStore UserStore) *Storage {
-	return NewStorageWithClients(userStore, clients)
-}
+// NewStorage creates the store, validates inputs, and starts the expiry
+// cleanup goroutine. Call Close to stop it.
+func NewStorage(userStore UserStore, clients map[string]*Client, signingKeyPEM *rsa.PrivateKey, keyID string) (*Storage, error) {
+	if userStore == nil || userStore.ConfiguredUser() == nil {
+		return nil, errors.New("user store is not configured")
+	}
+	if len(clients) == 0 {
+		return nil, errors.New("no clients configured")
+	}
+	if signingKeyPEM == nil {
+		return nil, errors.New("signing key is missing")
+	}
+	if err := signingKeyPEM.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid signing key: %w", err)
+	}
+	if signingKeyPEM.N.BitLen() < config.MinSigningKeyBits {
+		return nil, fmt.Errorf("signing key must be at least %d bits", config.MinSigningKeyBits)
+	}
+	if keyID == "" {
+		return nil, errors.New("signing key id is empty")
+	}
 
-func NewStorageWithClients(userStore UserStore, clients map[string]*Client) *Storage {
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
-	return &Storage{
-		authRequests:  make(map[string]*AuthRequest),
-		codes:         make(map[string]string),
-		tokens:        make(map[string]*Token),
-		refreshTokens: make(map[string]*RefreshToken),
-		clients:       clients,
-		userStore:     userStore,
-		services: map[string]Service{
-			userStore.ExampleClientID(): {
-				keys: map[string]*rsa.PublicKey{
-					"key1": serviceKey1,
-				},
-			},
-		},
-		signingKey: signingKey{
-			id:        uuid.NewString(),
+	clientCopies := make(map[string]*Client, len(clients))
+	for id, client := range clients {
+		if client == nil {
+			return nil, fmt.Errorf("client %q is nil", id)
+		}
+		clientCopies[id] = client
+	}
+
+	s := &Storage{
+		authRequests:   make(map[string]*AuthRequest),
+		codes:          make(map[string]authCode),
+		tokens:         make(map[string]*Token),
+		clients:        clientCopies,
+		userStore:      userStore,
+		now:            time.Now,
+		authRequestTTL: AuthRequestTTL,
+		codeTTL:        AuthCodeTTL,
+		accessTokenTTL: AccessTokenTTL,
+		signingKey: &signingKey{
+			id:        keyID,
 			algorithm: jose.RS256,
-			key:       key,
+			key:       signingKeyPEM,
 		},
-		deviceCodes: make(map[string]deviceAuthorizationEntry),
-		userCodes:   make(map[string]string),
-		serviceUsers: map[string]*Client{
-			"sid1": {
-				id:     "sid1",
-				secret: "verysecret",
-				grantTypes: []oidc.GrantType{
-					oidc.GrantTypeClientCredentials,
-				},
-				accessTokenType: op.AccessTokenTypeBearer,
-			},
-		},
+		stop: make(chan struct{}),
+	}
+	go s.cleanupLoop(DefaultCleanupInterval)
+	return s, nil
+}
+
+// Close stops the background cleanup goroutine.
+func (s *Storage) Close() {
+	s.closeOnce.Do(func() { close(s.stop) })
+}
+
+func (s *Storage) cleanupLoop(interval time.Duration) {
+	if interval <= 0 {
+		interval = DefaultCleanupInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			s.cleanupExpired()
+		case <-s.stop:
+			return
+		}
 	}
 }
 
-// CheckUsernamePassword implements the `authenticate` interface of the login
+func (s *Storage) cleanupExpired() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for id, req := range s.authRequests {
+		if req.expired(now) {
+			delete(s.authRequests, id)
+		}
+	}
+	for code, entry := range s.codes {
+		if !now.Before(entry.expiresAt) {
+			delete(s.codes, code)
+		}
+	}
+	for id, token := range s.tokens {
+		if !now.Before(token.Expiration) {
+			delete(s.tokens, id)
+		}
+	}
+}
+
+// FixedIdentity returns the single configured username and email for the login UI.
+func (s *Storage) FixedIdentity() (username, email string) {
+	user := s.userStore.ConfiguredUser()
+	if user == nil {
+		return "", ""
+	}
+	return user.Username, user.Email
+}
+
+// ClientByID returns a configured client by id.
+func (s *Storage) ClientByID(clientID string) (*Client, bool) {
+	client, ok := s.clients[clientID]
+	return client, ok
+}
+
+// RedirectOrigins returns the unique scheme://host origins of all configured
+// client redirect URIs. The login page CSP uses these so browsers permit the
+// post-login form-submission redirect chain to reach client callbacks.
+func (s *Storage) RedirectOrigins() []string {
+	seen := make(map[string]struct{})
+	for _, client := range s.clients {
+		for _, raw := range client.redirectURIs {
+			u, err := url.Parse(raw)
+			if err != nil || u.Scheme == "" || u.Host == "" {
+				continue
+			}
+			seen[u.Scheme+"://"+u.Host] = struct{}{}
+		}
+	}
+	origins := make([]string, 0, len(seen))
+	for origin := range seen {
+		origins = append(origins, origin)
+	}
+	sort.Strings(origins)
+	return origins
+}
+
+// CheckUsernamePassword implements the login authentication step, setting
+// the subject, auth_time, and done flag on the authorization request.
 func (s *Storage) CheckUsernamePassword(username, password, id string) error {
-	s.lock.Lock()
-	defer s.lock.Unlock()
+	s.mu.Lock()
 	request, ok := s.authRequests[id]
 	if !ok {
-		return fmt.Errorf("request not found")
+		s.mu.Unlock()
+		return errInvalidAuthRequest
+	}
+	if request.expired(s.now()) {
+		delete(s.authRequests, id)
+		deleteCodesForRequest(s.codes, id)
+		s.mu.Unlock()
+		return errInvalidAuthRequest
+	}
+	if request.done {
+		s.mu.Unlock()
+		return errInvalidAuthRequest
+	}
+	s.mu.Unlock()
+
+	if !s.userStore.CheckPassword(username, password) {
+		return errInvalidCredentials
 	}
 
-	// for demonstration purposes we'll check we'll have a simple user store and
-	// a plain text password.  For real world scenarios, be sure to have the password
-	// hashed and salted (e.g. using bcrypt)
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	request, ok = s.authRequests[id]
+	if !ok || request.expired(now) || request.done {
+		if ok {
+			delete(s.authRequests, id)
+			deleteCodesForRequest(s.codes, id)
+		}
+		return errInvalidAuthRequest
+	}
 	user := s.userStore.GetUserByUsername(username)
-	if user != nil && user.Password == password {
-		// be sure to set user id into the auth request after the user was checked,
-		// so that you'll be able to get more information about the user after the login
-		request.UserID = user.ID
-
-		// you will have to change some state on the request to guide the user through possible multiple steps of the login process
-		// in this example we'll simply check the username / password and set a boolean to true
-		// therefore we will also just check this boolean if the request / login has been finished
-		request.done = true
-		return nil
+	if user == nil {
+		return errInvalidCredentials
 	}
-	return fmt.Errorf("username or password wrong")
+	request.UserID = user.ID
+	request.authTime = now
+	request.done = true
+	return nil
 }
 
-func (s *Storage) CheckUsernamePasswordSimple(username, password string) error {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	user := s.userStore.GetUserByUsername(username)
-	if user != nil && user.Password == password {
-		return nil
+func deleteCodesForRequest(codes map[string]authCode, requestID string) {
+	for code, entry := range codes {
+		if entry.requestID == requestID {
+			delete(codes, code)
+		}
 	}
-	return fmt.Errorf("username or password wrong")
 }
 
-// CreateAuthRequest implements the op.Storage interface
-// it will be called after parsing and validation of the authentication request
+// CreateAuthRequest validates and stores an authorization request.
 func (s *Storage) CreateAuthRequest(ctx context.Context, authReq *oidc.AuthRequest, userID string) (op.AuthRequest, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	if len(authReq.Prompt) == 1 && authReq.Prompt[0] == "none" {
-		// With prompt=none, there is no way for the user to log in
-		// so return error right away.
+	if authReq == nil {
+		return nil, oidc.ErrInvalidRequest().WithDescription("missing authorization request")
+	}
+	if len(authReq.Prompt) == 1 && authReq.Prompt[0] == oidc.PromptNone {
 		return nil, oidc.ErrLoginRequired()
 	}
+	if authReq.ResponseType != oidc.ResponseTypeCode {
+		return nil, oidc.ErrInvalidRequest().WithDescription("only response_type=code is supported")
+	}
+	if authReq.State == "" {
+		return nil, oidc.ErrInvalidRequest().WithDescription("state is required")
+	}
+	if authReq.Nonce == "" {
+		return nil, oidc.ErrInvalidRequest().WithDescription("nonce is required")
+	}
+	if authReq.CodeChallenge == "" {
+		return nil, oidc.ErrInvalidRequest().WithDescription("code_challenge is required (PKCE S256)")
+	}
+	if authReq.CodeChallengeMethod != oidc.CodeChallengeMethodS256 {
+		return nil, oidc.ErrInvalidRequest().WithDescription("code_challenge_method must be S256")
+	}
+	if !validS256Challenge(authReq.CodeChallenge) {
+		return nil, oidc.ErrInvalidRequest().WithDescription("invalid code_challenge")
+	}
+	if len(authReq.Scopes) == 0 {
+		return nil, oidc.ErrInvalidRequest().WithDescription("scope is required")
+	}
 
-	// typically, you'll fill your storage / storage model with the information of the passed object
-	request := authRequestToInternal(authReq, userID)
+	client, ok := s.clients[authReq.ClientID]
+	if !ok {
+		return nil, oidc.ErrInvalidRequest().WithDescription("unknown client")
+	}
+	if !client.HasRedirectURI(authReq.RedirectURI) {
+		return nil, oidc.ErrInvalidRequestRedirectURI().WithDescription("redirect_uri is not registered")
+	}
+	hasOpenID := false
+	seen := make(map[string]struct{}, len(authReq.Scopes))
+	for _, scope := range authReq.Scopes {
+		if scope == config.ScopeOpenID {
+			hasOpenID = true
+		}
+		if _, exists := seen[scope]; exists {
+			return nil, oidc.ErrInvalidRequest().WithDescription("duplicate scope")
+		}
+		seen[scope] = struct{}{}
+		if !client.AllowsScope(scope) {
+			return nil, oidc.ErrInvalidRequest().WithDescription("scope not allowed for client")
+		}
+	}
+	if !hasOpenID {
+		return nil, oidc.ErrInvalidRequest().WithDescription("openid scope is required")
+	}
 
-	// you'll also have to create a unique id for the request (this might be done by your database; we'll use a uuid)
+	now := s.now()
+	request := authRequestToInternal(authReq, userID, now, s.authRequestTTL)
 	request.ID = uuid.NewString()
 
-	// and save it in your database (for demonstration purposed we will use a simple map)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.authRequests[request.ID] = request
-
-	// finally, return the request (which implements the AuthRequest interface of the OP
 	return request, nil
 }
 
-// AuthRequestByID implements the op.Storage interface
-// it will be called after the Login UI redirects back to the OIDC endpoint
+func validS256Challenge(challenge string) bool {
+	if len(challenge) != 43 {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(challenge)
+	return err == nil && len(decoded) == 32
+}
+
+// AuthRequestByID returns a live, non-expired authorization request.
 func (s *Storage) AuthRequestByID(ctx context.Context, id string) (op.AuthRequest, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	request, ok := s.authRequests[id]
 	if !ok {
-		return nil, fmt.Errorf("request not found")
+		return nil, errRequestNotFound
+	}
+	if request.expired(s.now()) {
+		delete(s.authRequests, id)
+		deleteCodesForRequest(s.codes, id)
+		return nil, errRequestNotFound
 	}
 	return request, nil
 }
 
-// AuthRequestByCode implements the op.Storage interface
-// it will be called after parsing and validation of the token request (in an authorization code flow)
+// AuthRequestByCode consumes an authorization code and returns its request.
 func (s *Storage) AuthRequestByCode(ctx context.Context, code string) (op.AuthRequest, error) {
-	// for this example we read the id by code and then get the request by id
-	requestID, ok := func() (string, bool) {
-		s.lock.Lock()
-		defer s.lock.Unlock()
-		requestID, ok := s.codes[code]
-		return requestID, ok
-	}()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.codes[code]
 	if !ok {
-		return nil, fmt.Errorf("code invalid or expired")
+		return nil, errCodeInvalid
 	}
-	return s.AuthRequestByID(ctx, requestID)
+	// Authorization codes are single-use regardless of later validation outcome.
+	delete(s.codes, code)
+	now := s.now()
+	if !now.Before(entry.expiresAt) {
+		return nil, errCodeInvalid
+	}
+	request, ok := s.authRequests[entry.requestID]
+	if !ok || request.expired(now) {
+		delete(s.authRequests, entry.requestID)
+		deleteCodesForRequest(s.codes, entry.requestID)
+		return nil, errCodeInvalid
+	}
+	return request, nil
 }
 
-// SaveAuthCode implements the op.Storage interface
-// it will be called after the authentication has been successful and before redirecting the user agent to the redirect_uri
-// (in an authorization code flow)
+// VerifyCodePKCE checks code_verifier against the PKCE challenge bound to
+// code without consuming the code.
+func (s *Storage) VerifyCodePKCE(code, verifier string) error {
+	if verifier == "" {
+		return oidc.ErrInvalidRequest().WithDescription("code_verifier is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.codes[code]
+	if !ok {
+		return oidc.ErrInvalidGrant().WithDescription("invalid code")
+	}
+	now := s.now()
+	if !now.Before(entry.expiresAt) {
+		delete(s.codes, code)
+		return oidc.ErrInvalidGrant().WithDescription("expired code")
+	}
+	request, ok := s.authRequests[entry.requestID]
+	if !ok || request.expired(now) {
+		return oidc.ErrInvalidGrant().WithDescription("expired authorization request")
+	}
+	challenge := request.GetCodeChallenge()
+	if challenge == nil || challenge.Method != oidc.CodeChallengeMethodS256 || !oidc.VerifyCodeChallenge(challenge, verifier) {
+		// A failed verifier invalidates the code to prevent retry/oracle abuse.
+		delete(s.codes, code)
+		return oidc.ErrInvalidGrant().WithDescription("invalid code_verifier")
+	}
+	return nil
+}
+
+// SaveAuthCode stores a fresh 60-second authorization code for a completed request.
 func (s *Storage) SaveAuthCode(ctx context.Context, id string, code string) error {
-	// for this example we'll just save the authRequestID to the code
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	s.codes[code] = id
+	if code == "" {
+		return errors.New("empty authorization code")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	request, ok := s.authRequests[id]
+	if !ok || request.expired(now) || !request.done {
+		return errors.New("authorization request not found or not completed")
+	}
+	s.codes[code] = authCode{requestID: id, expiresAt: now.Add(s.codeTTL)}
 	return nil
 }
 
-// DeleteAuthRequest implements the op.Storage interface
-// it will be called after creating the token response (id and access tokens) for a valid
-// - authentication request (in an implicit flow)
-// - token request (in an authorization code flow)
+// DeleteAuthRequest removes a completed authorization request and its codes.
 func (s *Storage) DeleteAuthRequest(ctx context.Context, id string) error {
-	// you can simply delete all reference to the auth request
-	s.lock.Lock()
-	defer s.lock.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	delete(s.authRequests, id)
-	for code, requestID := range s.codes {
-		if id == requestID {
-			delete(s.codes, code)
-			return nil
-		}
-	}
+	deleteCodesForRequest(s.codes, id)
 	return nil
 }
 
-// CreateAccessToken implements the op.Storage interface
-// it will be called for all requests able to return an access token (Authorization Code Flow, Implicit Flow, JWT Profile, ...)
+// CreateAccessToken issues an opaque access token bound to subject and client.
 func (s *Storage) CreateAccessToken(ctx context.Context, request op.TokenRequest) (string, time.Time, error) {
-	var applicationID string
-	switch req := request.(type) {
-	case *AuthRequest:
-		// if authenticated for an app (auth code / implicit flow) we must save the client_id to the token
-		applicationID = req.ApplicationID
-	case op.TokenExchangeRequest:
-		applicationID = req.GetClientID()
+	authReq, ok := request.(*AuthRequest)
+	if !ok || authReq == nil {
+		return "", time.Time{}, oidc.ErrInvalidGrant().WithDescription("unsupported token request")
 	}
 
-	token, err := s.accessToken(applicationID, "", request.GetSubject(), request.GetAudience(), request.GetScopes())
-	if err != nil {
-		return "", time.Time{}, err
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	stored, exists := s.authRequests[authReq.ID]
+	if !exists || stored != authReq || !stored.done || stored.expired(now) {
+		return "", time.Time{}, oidc.ErrInvalidGrant().WithDescription("authorization request is not valid")
 	}
-	return token.ID, token.Expiration, nil
+	user := s.userStore.ConfiguredUser()
+	if user == nil || stored.UserID != user.ID {
+		return "", time.Time{}, oidc.ErrInvalidGrant().WithDescription("subject is not valid")
+	}
+	if _, ok := s.clients[stored.ApplicationID]; !ok {
+		return "", time.Time{}, oidc.ErrInvalidGrant().WithDescription("client is not valid")
+	}
+
+	expiration := now.Add(s.accessTokenTTL)
+	token := &Token{
+		ID:            uuid.NewString(),
+		ApplicationID: stored.ApplicationID,
+		Subject:       stored.UserID,
+		Audience:      append([]string(nil), stored.GetAudience()...),
+		Expiration:    expiration,
+		Scopes:        append([]string(nil), stored.Scopes...),
+	}
+	s.tokens[token.ID] = token
+	return token.ID, expiration, nil
 }
 
-// CreateAccessAndRefreshTokens implements the op.Storage interface
-// it will be called for all requests able to return an access and refresh token (Authorization Code Flow, Refresh Token Request)
+// CreateAccessAndRefreshTokens never issues refresh tokens.
 func (s *Storage) CreateAccessAndRefreshTokens(ctx context.Context, request op.TokenRequest, currentRefreshToken string) (accessTokenID string, newRefreshToken string, expiration time.Time, err error) {
-	// generate tokens via token exchange flow if request is relevant
-	if teReq, ok := request.(op.TokenExchangeRequest); ok {
-		return s.exchangeRefreshToken(ctx, teReq)
-	}
-
-	// get the information depending on the request type / implementation
-	applicationID, authTime, amr := getInfoFromRequest(request)
-
-	// if currentRefreshToken is empty (Code Flow) we will have to create a new refresh token
-	if currentRefreshToken == "" {
-		refreshTokenID := uuid.NewString()
-		accessToken, err := s.accessToken(applicationID, refreshTokenID, request.GetSubject(), request.GetAudience(), request.GetScopes())
-		if err != nil {
-			return "", "", time.Time{}, err
-		}
-		refreshToken, err := s.createRefreshToken(accessToken, amr, authTime)
-		if err != nil {
-			return "", "", time.Time{}, err
-		}
-		return accessToken.ID, refreshToken, accessToken.Expiration, nil
-	}
-
-	// if we get here, the currentRefreshToken was not empty, so the call is a refresh token request
-	// we therefore will have to check the currentRefreshToken and renew the refresh token
-	refreshToken, refreshTokenID, err := s.renewRefreshToken(currentRefreshToken)
-	if err != nil {
-		return "", "", time.Time{}, err
-	}
-	accessToken, err := s.accessToken(applicationID, refreshTokenID, request.GetSubject(), request.GetAudience(), request.GetScopes())
-	if err != nil {
-		return "", "", time.Time{}, err
-	}
-	return accessToken.ID, refreshToken, accessToken.Expiration, nil
+	return "", "", time.Time{}, oidc.ErrUnsupportedGrantType().WithDescription("refresh tokens are not supported")
 }
 
-func (s *Storage) exchangeRefreshToken(ctx context.Context, request op.TokenExchangeRequest) (accessTokenID string, newRefreshToken string, expiration time.Time, err error) {
-	applicationID := request.GetClientID()
-	authTime := request.GetAuthTime()
-
-	refreshTokenID := uuid.NewString()
-	accessToken, err := s.accessToken(applicationID, refreshTokenID, request.GetSubject(), request.GetAudience(), request.GetScopes())
-	if err != nil {
-		return "", "", time.Time{}, err
-	}
-
-	refreshToken, err := s.createRefreshToken(accessToken, nil, authTime)
-	if err != nil {
-		return "", "", time.Time{}, err
-	}
-
-	return accessToken.ID, refreshToken, accessToken.Expiration, nil
-}
-
-// TokenRequestByRefreshToken implements the op.Storage interface
-// it will be called after parsing and validation of the refresh token request
+// TokenRequestByRefreshToken is unsupported.
 func (s *Storage) TokenRequestByRefreshToken(ctx context.Context, refreshToken string) (op.RefreshTokenRequest, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	token, ok := s.refreshTokens[refreshToken]
-	if !ok {
-		return nil, fmt.Errorf("invalid refresh_token")
-	}
-	return RefreshTokenRequestFromBusiness(token), nil
+	return nil, oidc.ErrUnsupportedGrantType().WithDescription("refresh_token grant is not supported")
 }
 
-// TerminateSession implements the op.Storage interface
-// it will be called after the user signed out, therefore the access and refresh token of the user of this client must be removed
+// TerminateSession removes access tokens for the user/client pair.
 func (s *Storage) TerminateSession(ctx context.Context, userID string, clientID string) error {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	for _, token := range s.tokens {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, token := range s.tokens {
 		if token.ApplicationID == clientID && token.Subject == userID {
-			delete(s.tokens, token.ID)
-			delete(s.refreshTokens, token.RefreshTokenID)
+			delete(s.tokens, id)
 		}
 	}
 	return nil
 }
 
-// GetRefreshTokenInfo looks up a refresh token and returns the token id and user id.
-// If given something that is not a refresh token, it must return error.
+// GetRefreshTokenInfo always reports an invalid refresh token.
 func (s *Storage) GetRefreshTokenInfo(ctx context.Context, clientID string, token string) (userID string, tokenID string, err error) {
-	refreshToken, ok := s.refreshTokens[token]
-	if !ok {
-		return "", "", op.ErrInvalidRefreshToken
-	}
-	return refreshToken.UserID, refreshToken.ID, nil
+	return "", "", op.ErrInvalidRefreshToken
 }
 
-// RevokeToken implements the op.Storage interface
-// it will be called after parsing and validation of the token revocation request
+// RevokeToken is unsupported; the revocation endpoint is disabled.
 func (s *Storage) RevokeToken(ctx context.Context, tokenIDOrToken string, userID string, clientID string) *oidc.Error {
-	// a single token was requested to be removed
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	accessToken, ok := s.tokens[tokenIDOrToken] // tokenID
-	if ok {
-		if accessToken.ApplicationID != clientID {
-			return oidc.ErrInvalidClient().WithDescription("token was not issued for this client")
-		}
-		// if it is an access token, just remove it
-		// you could also remove the corresponding refresh token if really necessary
-		delete(s.tokens, accessToken.ID)
-		return nil
-	}
-	refreshToken, ok := s.refreshTokens[tokenIDOrToken] // token
-	if !ok {
-		// if the token is neither an access nor a refresh token, just ignore it, the expected behaviour of
-		// being not valid (anymore) is achieved
-		return nil
-	}
-	if refreshToken.ApplicationID != clientID {
-		return oidc.ErrInvalidClient().WithDescription("token was not issued for this client")
-	}
-	// if it is a refresh token, you will have to remove the access token as well
-	delete(s.refreshTokens, refreshToken.ID)
-	for _, accessToken := range s.tokens {
-		if accessToken.RefreshTokenID == refreshToken.ID {
-			delete(s.tokens, accessToken.ID)
-			return nil
-		}
-	}
-	return nil
+	return oidc.ErrInvalidRequest().WithDescription("token revocation is not supported")
 }
 
-// SigningKey implements the op.Storage interface
-// it will be called when creating the OpenID Provider
+// SigningKey returns the persisted RSA signing key.
 func (s *Storage) SigningKey(ctx context.Context) (op.SigningKey, error) {
-	// in this example the signing key is a static rsa.PrivateKey and the algorithm used is RS256
-	// you would obviously have a more complex implementation and store / retrieve the key from your database as well
-	return &s.signingKey, nil
+	return s.signingKey, nil
 }
 
-// SignatureAlgorithms implements the op.Storage interface
-// it will be called to get the sign
+// SignatureAlgorithms returns RS256 only.
 func (s *Storage) SignatureAlgorithms(context.Context) ([]jose.SignatureAlgorithm, error) {
-	return []jose.SignatureAlgorithm{s.signingKey.algorithm}, nil
+	return []jose.SignatureAlgorithm{jose.RS256}, nil
 }
 
-// KeySet implements the op.Storage interface
-// it will be called to get the current (public) keys, among others for the keys_endpoint or for validating access_tokens on the userinfo_endpoint, ...
+// KeySet returns the public signing key with a stable kid.
 func (s *Storage) KeySet(ctx context.Context) ([]op.Key, error) {
-	// as mentioned above, this example only has a single signing key without key rotation,
-	// so it will directly use its public key
-	//
-	// when using key rotation you typically would store the public keys alongside the private keys in your database
-	// and give both of them an expiration date, with the public key having a longer lifetime
-	return []op.Key{&publicKey{s.signingKey}}, nil
+	return []op.Key{&publicKey{*s.signingKey}}, nil
 }
 
-// GetClientByClientID implements the op.Storage interface
-// it will be called whenever information (type, redirect_uris, ...) about the client behind the client_id is needed
+// GetClientByClientID returns a configured client.
 func (s *Storage) GetClientByClientID(ctx context.Context, clientID string) (op.Client, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
 	client, ok := s.clients[clientID]
 	if !ok {
-		return nil, fmt.Errorf("client not found")
+		return nil, errors.New("client not found")
 	}
-	return RedirectGlobsClient(client), nil
+	return client, nil
 }
 
-// AuthorizeClientIDSecret implements the op.Storage interface
-// it will be called for validating the client_id, client_secret on token or introspection requests
+// AuthorizeClientIDSecret verifies a client secret against its bcrypt hash.
 func (s *Storage) AuthorizeClientIDSecret(ctx context.Context, clientID, clientSecret string) error {
-	s.lock.Lock()
-	defer s.lock.Unlock()
 	client, ok := s.clients[clientID]
 	if !ok {
-		return fmt.Errorf("client not found")
+		return errors.New("invalid client credentials")
 	}
-	// for this example we directly check the secret
-	// obviously you would not have the secret in plain text, but rather hashed and salted (e.g. using bcrypt)
-	if client.secret != clientSecret {
-		return fmt.Errorf("invalid secret")
+	if clientSecret == "" {
+		return errors.New("invalid client credentials")
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(client.secretHash), []byte(clientSecret)); err != nil {
+		return errors.New("invalid client credentials")
 	}
 	return nil
 }
 
-// SetUserinfoFromScopes implements the op.Storage interface.
-// Provide an empty implementation and use SetUserinfoFromRequest instead.
+// SetUserinfoFromScopes is intentionally empty; SetUserinfoFromRequest is used.
 func (s *Storage) SetUserinfoFromScopes(ctx context.Context, userinfo *oidc.UserInfo, userID, clientID string, scopes []string) error {
 	return nil
 }
 
-// SetUserinfoFromRequests implements the op.CanSetUserinfoFromRequest interface.  In the
-// next major release, it will be required for op.Storage.
-// It will be called for the creation of an id_token, so we'll just pass it to the private function without any further check
+// SetUserinfoFromRequest populates claims for ID token creation.
 func (s *Storage) SetUserinfoFromRequest(ctx context.Context, userinfo *oidc.UserInfo, token op.IDTokenRequest, scopes []string) error {
 	return s.setUserinfo(ctx, userinfo, token.GetSubject(), token.GetClientID(), scopes)
 }
 
-// SetUserinfoFromToken implements the op.Storage interface
-// it will be called for the userinfo endpoint, so we read the token and pass the information from that to the private function
+// SetUserinfoFromToken populates claims for the UserInfo endpoint after
+// checking token existence, expiry, and subject.
 func (s *Storage) SetUserinfoFromToken(ctx context.Context, userinfo *oidc.UserInfo, tokenID, subject, origin string) error {
-	token, ok := func() (*Token, bool) {
-		s.lock.Lock()
-		defer s.lock.Unlock()
-		token, ok := s.tokens[tokenID]
-		return token, ok
-	}()
-	if !ok {
-		return fmt.Errorf("token is invalid or has expired")
+	s.mu.Lock()
+	token, ok := s.tokens[tokenID]
+	now := s.now()
+	if ok && !now.Before(token.Expiration) {
+		delete(s.tokens, tokenID)
+		s.mu.Unlock()
+		return errors.New("token is invalid or has expired")
 	}
-	// the userinfo endpoint should support CORS. If it's not possible to specify a specific origin in the CORS handler,
-	// and you have to specify a wildcard (*) origin, then you could also check here if the origin which called the userinfo endpoint here directly
-	// note that the origin can be empty (if called by a web client)
-	//
-	// if origin != "" {
-	//	client, ok := s.clients[token.ApplicationID]
-	//	if !ok {
-	//		return fmt.Errorf("client not found")
-	//	}
-	//	if err := checkAllowedOrigins(client.allowedOrigins, origin); err != nil {
-	//		return err
-	//	}
-	//}
-	return s.setUserinfo(ctx, userinfo, token.Subject, token.ApplicationID, token.Scopes)
+	if !ok {
+		s.mu.Unlock()
+		return errors.New("token is invalid or has expired")
+	}
+	tokenCopy := *token
+	tokenCopy.Scopes = append([]string(nil), token.Scopes...)
+	tokenCopy.Audience = append([]string(nil), token.Audience...)
+	s.mu.Unlock()
+
+	if tokenCopy.Subject != subject {
+		return errors.New("token subject mismatch")
+	}
+	user := s.userStore.ConfiguredUser()
+	if user == nil || tokenCopy.Subject != user.ID {
+		return errors.New("token subject is not valid")
+	}
+	return s.setUserinfo(ctx, userinfo, tokenCopy.Subject, tokenCopy.ApplicationID, tokenCopy.Scopes)
 }
 
-// SetIntrospectionFromToken implements the op.Storage interface
-// it will be called for the introspection endpoint, so we read the token and pass the information from that to the private function
+// SetIntrospectionFromToken validates token expiry for introspection.
 func (s *Storage) SetIntrospectionFromToken(ctx context.Context, introspection *oidc.IntrospectionResponse, tokenID, subject, clientID string) error {
-	token, ok := func() (*Token, bool) {
-		s.lock.Lock()
-		defer s.lock.Unlock()
-		token, ok := s.tokens[tokenID]
-		return token, ok
-	}()
-	if !ok {
-		return fmt.Errorf("token is invalid or has expired")
+	s.mu.Lock()
+	token, ok := s.tokens[tokenID]
+	now := s.now()
+	if ok && !now.Before(token.Expiration) {
+		delete(s.tokens, tokenID)
+		ok = false
 	}
-	// check if the client is part of the requested audience
-	for _, aud := range token.Audience {
+	if !ok {
+		s.mu.Unlock()
+		return errTokenInvalid
+	}
+	tokenCopy := *token
+	tokenCopy.Scopes = append([]string(nil), token.Scopes...)
+	tokenCopy.Audience = append([]string(nil), token.Audience...)
+	s.mu.Unlock()
+
+	if tokenCopy.Subject != subject {
+		return errTokenInvalid
+	}
+	authorized := false
+	for _, aud := range tokenCopy.Audience {
 		if aud == clientID {
-			// the introspection response only has to return a boolean (active) if the token is active
-			// this will automatically be done by the library if you don't return an error
-			// you can also return further information about the user / associated token
-			// e.g. the userinfo (equivalent to userinfo endpoint)
-
-			userInfo := new(oidc.UserInfo)
-			err := s.setUserinfo(ctx, userInfo, subject, clientID, token.Scopes)
-			if err != nil {
-				return err
-			}
-			introspection.SetUserInfo(userInfo)
-			//...and also the requested scopes...
-			introspection.Scope = token.Scopes
-			//...and the client the token was issued to
-			introspection.ClientID = token.ApplicationID
-			return nil
-		}
-	}
-	return fmt.Errorf("token is not valid for this client")
-}
-
-// GetPrivateClaimsFromScopes implements the op.Storage interface
-// it will be called for the creation of a JWT access token to assert claims for custom scopes
-func (s *Storage) GetPrivateClaimsFromScopes(ctx context.Context, userID, clientID string, scopes []string) (claims map[string]any, err error) {
-	return s.getPrivateClaimsFromScopes(ctx, userID, clientID, scopes)
-}
-
-func (s *Storage) getPrivateClaimsFromScopes(ctx context.Context, userID, clientID string, scopes []string) (claims map[string]any, err error) {
-	for _, scope := range scopes {
-		switch scope {
-		case CustomScope:
-			claims = appendClaim(claims, CustomClaim, customClaim(clientID))
-		}
-	}
-	return claims, nil
-}
-
-// GetKeyByIDAndClientID implements the op.Storage interface
-// it will be called to validate the signatures of a JWT (JWT Profile Grant and Authentication)
-func (s *Storage) GetKeyByIDAndClientID(ctx context.Context, keyID, clientID string) (*jose.JSONWebKey, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	service, ok := s.services[clientID]
-	if !ok {
-		return nil, fmt.Errorf("clientID not found")
-	}
-	key, ok := service.keys[keyID]
-	if !ok {
-		return nil, fmt.Errorf("key not found")
-	}
-	return &jose.JSONWebKey{
-		KeyID: keyID,
-		Use:   "sig",
-		Key:   key,
-	}, nil
-}
-
-// ValidateJWTProfileScopes implements the op.Storage interface
-// it will be called to validate the scopes of a JWT Profile Authorization Grant request
-func (s *Storage) ValidateJWTProfileScopes(ctx context.Context, userID string, scopes []string) ([]string, error) {
-	allowedScopes := make([]string, 0)
-	for _, scope := range scopes {
-		if scope == oidc.ScopeOpenID {
-			allowedScopes = append(allowedScopes, scope)
-		}
-	}
-	return allowedScopes, nil
-}
-
-// Health implements the op.Storage interface
-func (s *Storage) Health(ctx context.Context) error {
-	return nil
-}
-
-// createRefreshToken will store a refresh_token in-memory based on the provided information
-func (s *Storage) createRefreshToken(accessToken *Token, amr []string, authTime time.Time) (string, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	token := &RefreshToken{
-		ID:            accessToken.RefreshTokenID,
-		Token:         accessToken.RefreshTokenID,
-		AuthTime:      authTime,
-		AMR:           amr,
-		ApplicationID: accessToken.ApplicationID,
-		UserID:        accessToken.Subject,
-		Audience:      accessToken.Audience,
-		Expiration:    time.Now().Add(5 * time.Hour),
-		Scopes:        accessToken.Scopes,
-	}
-	s.refreshTokens[token.ID] = token
-	return token.Token, nil
-}
-
-// renewRefreshToken checks the provided refresh_token and creates a new one based on the current
-func (s *Storage) renewRefreshToken(currentRefreshToken string) (string, string, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	refreshToken, ok := s.refreshTokens[currentRefreshToken]
-	if !ok {
-		return "", "", fmt.Errorf("invalid refresh token")
-	}
-	// deletes the refresh token and all access tokens which were issued based on this refresh token
-	delete(s.refreshTokens, currentRefreshToken)
-	for _, token := range s.tokens {
-		if token.RefreshTokenID == currentRefreshToken {
-			delete(s.tokens, token.ID)
+			authorized = true
 			break
 		}
 	}
-	// creates a new refresh token based on the current one
-	token := uuid.NewString()
-	refreshToken.Token = token
-	refreshToken.ID = token
-	s.refreshTokens[token] = refreshToken
-	return token, refreshToken.ID, nil
-}
-
-// accessToken will store an access_token in-memory based on the provided information
-func (s *Storage) accessToken(applicationID, refreshTokenID, subject string, audience, scopes []string) (*Token, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	token := &Token{
-		ID:             uuid.NewString(),
-		ApplicationID:  applicationID,
-		RefreshTokenID: refreshTokenID,
-		Subject:        subject,
-		Audience:       audience,
-		Expiration:     time.Now().Add(5 * time.Minute),
-		Scopes:         scopes,
+	if !authorized {
+		return errors.New("token is not valid for this client")
 	}
-	s.tokens[token.ID] = token
-	return token, nil
+	userInfo := new(oidc.UserInfo)
+	if err := s.setUserinfo(ctx, userInfo, subject, clientID, tokenCopy.Scopes); err != nil {
+		return err
+	}
+	introspection.SetUserInfo(userInfo)
+	introspection.Scope = tokenCopy.Scopes
+	introspection.ClientID = tokenCopy.ApplicationID
+	return nil
 }
 
-// setUserinfo sets the info based on the user, scopes and if necessary the clientID
-func (s *Storage) setUserinfo(ctx context.Context, userInfo *oidc.UserInfo, userID, clientID string, scopes []string) (err error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
+// GetPrivateClaimsFromScopes returns no custom claims.
+func (s *Storage) GetPrivateClaimsFromScopes(ctx context.Context, userID, clientID string, scopes []string) (map[string]any, error) {
+	return nil, nil
+}
+
+// GetKeyByIDAndClientID explicitly rejects JWT profile authentication.
+func (s *Storage) GetKeyByIDAndClientID(ctx context.Context, keyID, clientID string) (*jose.JSONWebKey, error) {
+	return nil, errors.New("JWT profile is not supported")
+}
+
+// ValidateJWTProfileScopes explicitly rejects JWT profile grants.
+func (s *Storage) ValidateJWTProfileScopes(ctx context.Context, userID string, scopes []string) ([]string, error) {
+	return nil, errors.New("JWT profile is not supported")
+}
+
+// Health reports store readiness.
+func (s *Storage) Health(ctx context.Context) error {
+	if s.userStore == nil || s.userStore.ConfiguredUser() == nil {
+		return errors.New("user store is not configured")
+	}
+	if len(s.clients) == 0 {
+		return errors.New("no clients configured")
+	}
+	if s.signingKey == nil || s.signingKey.key == nil {
+		return errors.New("signing key is not configured")
+	}
+	return nil
+}
+
+func (s *Storage) setUserinfo(ctx context.Context, userInfo *oidc.UserInfo, userID, clientID string, scopes []string) error {
 	user := s.userStore.GetUserByID(userID)
 	if user == nil {
-		return fmt.Errorf("user not found")
+		return errors.New("user not found")
 	}
 	for _, scope := range scopes {
 		switch scope {
@@ -657,264 +670,30 @@ func (s *Storage) setUserinfo(ctx context.Context, userInfo *oidc.UserInfo, user
 			userInfo.EmailVerified = oidc.Bool(user.EmailVerified)
 		case oidc.ScopeProfile:
 			userInfo.PreferredUsername = user.Username
-			userInfo.Name = user.FirstName + " " + user.LastName
-			userInfo.FamilyName = user.LastName
-			userInfo.GivenName = user.FirstName
-			userInfo.Locale = oidc.NewLocale(user.PreferredLanguage)
-		case oidc.ScopePhone:
-			userInfo.PhoneNumber = user.Phone
-			userInfo.PhoneNumberVerified = user.PhoneVerified
-		case CustomScope:
-			// you can also have a custom scope and assert public or custom claims based on that
-			userInfo.AppendClaims(CustomClaim, customClaim(clientID))
+			userInfo.Name = user.Name
+			userInfo.GivenName = user.GivenName
+			userInfo.FamilyName = user.FamilyName
+			if user.Locale != "" {
+				if tag, err := language.Parse(user.Locale); err == nil {
+					userInfo.Locale = oidc.NewLocale(tag)
+				}
+			}
+			if len(user.Groups) > 0 {
+				userInfo.AppendClaims("groups", append([]string(nil), user.Groups...))
+			}
 		}
 	}
 	return nil
 }
 
-// ValidateTokenExchangeRequest implements the op.TokenExchangeStorage interface
-// it will be called to validate parsed Token Exchange Grant request
-func (s *Storage) ValidateTokenExchangeRequest(ctx context.Context, request op.TokenExchangeRequest) error {
-	if request.GetRequestedTokenType() == "" {
-		request.SetRequestedTokenType(oidc.RefreshTokenType)
-	}
-
-	// Just an example, some use cases might need this use case
-	if request.GetExchangeSubjectTokenType() == oidc.IDTokenType && request.GetRequestedTokenType() == oidc.RefreshTokenType {
-		return errors.New("exchanging id_token to refresh_token is not supported")
-	}
-
-	// Check impersonation permissions
-	if request.GetExchangeActor() == "" && !s.userStore.GetUserByID(request.GetExchangeSubject()).IsAdmin {
-		return errors.New("user doesn't have impersonation permission")
-	}
-
-	allowedScopes := make([]string, 0)
-	for _, scope := range request.GetScopes() {
-		if scope == oidc.ScopeAddress {
-			continue
-		}
-
-		if strings.HasPrefix(scope, CustomScopeImpersonatePrefix) {
-			subject := strings.TrimPrefix(scope, CustomScopeImpersonatePrefix)
-			request.SetSubject(subject)
-		}
-
-		allowedScopes = append(allowedScopes, scope)
-	}
-
-	request.SetCurrentScopes(allowedScopes)
-
-	return nil
-}
-
-// ValidateTokenExchangeRequest implements the op.TokenExchangeStorage interface
-// Common use case is to store request for audit purposes. For this example we skip the storing.
-func (s *Storage) CreateTokenExchangeRequest(ctx context.Context, request op.TokenExchangeRequest) error {
-	return nil
-}
-
-// GetPrivateClaimsFromScopesForTokenExchange implements the op.TokenExchangeStorage interface
-// it will be called for the creation of an exchanged JWT access token to assert claims for custom scopes
-// plus adding token exchange specific claims related to delegation or impersonation
-func (s *Storage) GetPrivateClaimsFromTokenExchangeRequest(ctx context.Context, request op.TokenExchangeRequest) (claims map[string]any, err error) {
-	claims, err = s.getPrivateClaimsFromScopes(ctx, "", request.GetClientID(), request.GetScopes())
-	if err != nil {
-		return nil, err
-	}
-
-	for k, v := range s.getTokenExchangeClaims(ctx, request) {
-		claims = appendClaim(claims, k, v)
-	}
-
-	return claims, nil
-}
-
-// SetUserinfoFromScopesForTokenExchange implements the op.TokenExchangeStorage interface
-// it will be called for the creation of an id_token - we are using the same private function as for other flows,
-// plus adding token exchange specific claims related to delegation or impersonation
-func (s *Storage) SetUserinfoFromTokenExchangeRequest(ctx context.Context, userinfo *oidc.UserInfo, request op.TokenExchangeRequest) error {
-	err := s.setUserinfo(ctx, userinfo, request.GetSubject(), request.GetClientID(), request.GetScopes())
-	if err != nil {
-		return err
-	}
-
-	for k, v := range s.getTokenExchangeClaims(ctx, request) {
-		userinfo.AppendClaims(k, v)
-	}
-
-	return nil
-}
-
-func (s *Storage) getTokenExchangeClaims(ctx context.Context, request op.TokenExchangeRequest) (claims map[string]any) {
-	for _, scope := range request.GetScopes() {
-		switch {
-		case strings.HasPrefix(scope, CustomScopeImpersonatePrefix) && request.GetExchangeActor() == "":
-			// Set actor subject claim for impersonation flow
-			claims = appendClaim(claims, "act", map[string]any{
-				"sub": request.GetExchangeSubject(),
-			})
-		}
-	}
-
-	// Set actor subject claim for delegation flow
-	// if request.GetExchangeActor() != "" {
-	// 	claims = appendClaim(claims, "act", map[string]any{
-	// 		"sub": request.GetExchangeActor(),
-	// 	})
-	// }
-
-	return claims
-}
-
-// getInfoFromRequest returns the clientID, authTime and amr depending on the op.TokenRequest type / implementation
-func getInfoFromRequest(req op.TokenRequest) (clientID string, authTime time.Time, amr []string) {
-	authReq, ok := req.(*AuthRequest) // Code Flow (with scope offline_access)
-	if ok {
-		return authReq.ApplicationID, authReq.authTime, authReq.GetAMR()
-	}
-	refreshReq, ok := req.(*RefreshTokenRequest) // Refresh Token Request
-	if ok {
-		return refreshReq.ApplicationID, refreshReq.AuthTime, refreshReq.AMR
-	}
-	return "", time.Time{}, nil
-}
-
-// customClaim demonstrates how to return custom claims based on provided information
-func customClaim(clientID string) map[string]any {
-	return map[string]any{
-		"client": clientID,
-		"other":  "stuff",
-	}
-}
-
-func appendClaim(claims map[string]any, claim string, value any) map[string]any {
-	if claims == nil {
-		claims = make(map[string]any)
-	}
-	claims[claim] = value
-	return claims
-}
-
-type deviceAuthorizationEntry struct {
-	deviceCode string
-	userCode   string
-	state      *op.DeviceAuthorizationState
-}
-
-func (s *Storage) StoreDeviceAuthorization(ctx context.Context, clientID, deviceCode, userCode string, expires time.Time, scopes []string) error {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	if _, ok := s.clients[clientID]; !ok {
-		return errors.New("client not found")
-	}
-
-	if _, ok := s.userCodes[userCode]; ok {
-		return op.ErrDuplicateUserCode
-	}
-
-	s.deviceCodes[deviceCode] = deviceAuthorizationEntry{
-		deviceCode: deviceCode,
-		userCode:   userCode,
-		state: &op.DeviceAuthorizationState{
-			ClientID: clientID,
-			Scopes:   scopes,
-			Expires:  expires,
-		},
-	}
-
-	s.userCodes[userCode] = deviceCode
-	return nil
-}
-
-func (s *Storage) GetDeviceAuthorizatonState(ctx context.Context, clientID, deviceCode string) (*op.DeviceAuthorizationState, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	entry, ok := s.deviceCodes[deviceCode]
-	if !ok || entry.state.ClientID != clientID {
-		return nil, errors.New("device code not found for client") // is there a standard not found error in the framework?
-	}
-
-	return entry.state, nil
-}
-
-func (s *Storage) GetDeviceAuthorizationByUserCode(ctx context.Context, userCode string) (*op.DeviceAuthorizationState, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	entry, ok := s.deviceCodes[s.userCodes[userCode]]
-	if !ok {
-		return nil, errors.New("user code not found")
-	}
-
-	return entry.state, nil
-}
-
-func (s *Storage) CompleteDeviceAuthorization(ctx context.Context, userCode, subject string) error {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	entry, ok := s.deviceCodes[s.userCodes[userCode]]
-	if !ok {
-		return errors.New("user code not found")
-	}
-
-	entry.state.Subject = subject
-	entry.state.Done = true
-	return nil
-}
-
-func (s *Storage) DenyDeviceAuthorization(ctx context.Context, userCode string) error {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	s.deviceCodes[s.userCodes[userCode]].state.Denied = true
-	return nil
-}
-
-// AuthRequestDone is used by testing and is not required to implement op.Storage
+// AuthRequestDone marks a request completed; intended for tests.
 func (s *Storage) AuthRequestDone(id string) error {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	if req, ok := s.authRequests[id]; ok {
-		req.done = true
-		return nil
-	}
-
-	return errors.New("request not found")
-}
-
-func (s *Storage) ClientCredentials(ctx context.Context, clientID, clientSecret string) (op.Client, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	client, ok := s.serviceUsers[clientID]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	request, ok := s.authRequests[id]
 	if !ok {
-		return nil, errors.New("wrong service user or password")
+		return errRequestNotFound
 	}
-	if client.secret != clientSecret {
-		return nil, errors.New("wrong service user or password")
-	}
-
-	return client, nil
-}
-
-func (s *Storage) ClientCredentialsTokenRequest(ctx context.Context, clientID string, scopes []string) (op.TokenRequest, error) {
-	client, ok := s.serviceUsers[clientID]
-	if !ok {
-		return nil, errors.New("wrong service user or password")
-	}
-
-	return &oidc.JWTTokenRequest{
-		Subject:  client.id,
-		Audience: []string{clientID},
-		Scopes:   scopes,
-	}, nil
+	request.done = true
+	return nil
 }

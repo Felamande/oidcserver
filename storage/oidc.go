@@ -7,21 +7,9 @@ import (
 	"golang.org/x/text/language"
 
 	"github.com/zitadel/oidc/v3/pkg/oidc"
-	"github.com/zitadel/oidc/v3/pkg/op"
 )
 
-const (
-	// CustomScope is an example for how to use custom scopes in this library
-	//(in this scenario, when requested, it will return a custom claim)
-	CustomScope = "custom_scope"
-
-	// CustomClaim is an example for how to return custom claims with this library
-	CustomClaim = "custom_claim"
-
-	// CustomScopeImpersonatePrefix is an example scope prefix for passing user id to impersonate using token exchage
-	CustomScopeImpersonatePrefix = "custom_scope:impersonate:"
-)
-
+// AuthRequest is the in-memory authorization request state.
 type AuthRequest struct {
 	ID            string
 	CreationDate  time.Time
@@ -39,12 +27,16 @@ type AuthRequest struct {
 	Nonce         string
 	CodeChallenge *OIDCCodeChallenge
 
-	done     bool
-	authTime time.Time
+	expiresAt time.Time
+	done      bool
+	authTime  time.Time
+}
+
+func (a *AuthRequest) expired(now time.Time) bool {
+	return !a.expiresAt.IsZero() && !now.Before(a.expiresAt)
 }
 
 // LogValue allows you to define which fields will be logged.
-// Implements the [slog.LogValuer]
 func (a *AuthRequest) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("id", a.ID),
@@ -56,84 +48,55 @@ func (a *AuthRequest) LogValue() slog.Value {
 	)
 }
 
-func (a *AuthRequest) GetID() string {
-	return a.ID
-}
+func (a *AuthRequest) GetID() string { return a.ID }
 
-func (a *AuthRequest) GetACR() string {
-	return "" // we won't handle acr in this example
-}
+func (a *AuthRequest) GetACR() string { return "" }
 
-func (a *AuthRequest) GetAMR() []string {
-	// this example only uses password for authentication
-	if a.done {
-		return []string{"pwd"}
-	}
-	return nil
-}
+// GetAMR always reports password authentication.
+func (a *AuthRequest) GetAMR() []string { return []string{"pwd"} }
 
-func (a *AuthRequest) GetAudience() []string {
-	return []string{a.ApplicationID} // this example will always just use the client_id as audience
-}
+func (a *AuthRequest) GetAudience() []string { return []string{a.ApplicationID} }
 
-func (a *AuthRequest) GetAuthTime() time.Time {
-	return a.authTime
-}
+func (a *AuthRequest) GetAuthTime() time.Time { return a.authTime }
 
-func (a *AuthRequest) GetClientID() string {
-	return a.ApplicationID
-}
+func (a *AuthRequest) GetClientID() string { return a.ApplicationID }
 
 func (a *AuthRequest) GetCodeChallenge() *oidc.CodeChallenge {
 	return CodeChallengeToOIDC(a.CodeChallenge)
 }
 
-func (a *AuthRequest) GetNonce() string {
-	return a.Nonce
-}
+func (a *AuthRequest) GetNonce() string { return a.Nonce }
 
-func (a *AuthRequest) GetRedirectURI() string {
-	return a.CallbackURI
-}
+func (a *AuthRequest) GetRedirectURI() string { return a.CallbackURI }
 
-func (a *AuthRequest) GetResponseType() oidc.ResponseType {
-	return a.ResponseType
-}
+func (a *AuthRequest) GetResponseType() oidc.ResponseType { return a.ResponseType }
 
-func (a *AuthRequest) GetResponseMode() oidc.ResponseMode {
-	return a.ResponseMode
-}
+func (a *AuthRequest) GetResponseMode() oidc.ResponseMode { return a.ResponseMode }
 
-func (a *AuthRequest) GetScopes() []string {
-	return a.Scopes
-}
+func (a *AuthRequest) GetScopes() []string { return a.Scopes }
 
-func (a *AuthRequest) GetState() string {
-	return a.TransferState
-}
+func (a *AuthRequest) GetState() string { return a.TransferState }
 
-func (a *AuthRequest) GetSubject() string {
-	return a.UserID
-}
+func (a *AuthRequest) GetSubject() string { return a.UserID }
 
-func (a *AuthRequest) Done() bool {
-	return a.done
-}
+func (a *AuthRequest) Done() bool { return a.done }
 
+// PromptToInternal keeps supported prompt values.
 func PromptToInternal(oidcPrompt oidc.SpaceDelimitedArray) []string {
 	prompts := make([]string, 0, len(oidcPrompt))
-	for _, oidcPrompt := range oidcPrompt {
-		switch oidcPrompt {
+	for _, prompt := range oidcPrompt {
+		switch prompt {
 		case oidc.PromptNone,
 			oidc.PromptLogin,
 			oidc.PromptConsent,
 			oidc.PromptSelectAccount:
-			prompts = append(prompts, oidcPrompt)
+			prompts = append(prompts, prompt)
 		}
 	}
 	return prompts
 }
 
+// MaxAgeToInternal converts max_age seconds to a duration.
 func MaxAgeToInternal(maxAge *uint) *time.Duration {
 	if maxAge == nil {
 		return nil
@@ -142,9 +105,10 @@ func MaxAgeToInternal(maxAge *uint) *time.Duration {
 	return &dur
 }
 
-func authRequestToInternal(authReq *oidc.AuthRequest, userID string) *AuthRequest {
+func authRequestToInternal(authReq *oidc.AuthRequest, userID string, now time.Time, ttl time.Duration) *AuthRequest {
 	return &AuthRequest{
-		CreationDate:  time.Now(),
+		CreationDate:  now,
+		expiresAt:     now.Add(ttl),
 		ApplicationID: authReq.ClientID,
 		CallbackURI:   authReq.RedirectURI,
 		TransferState: authReq.State,
@@ -153,7 +117,7 @@ func authRequestToInternal(authReq *oidc.AuthRequest, userID string) *AuthReques
 		LoginHint:     authReq.LoginHint,
 		MaxAuthAge:    MaxAgeToInternal(authReq.MaxAge),
 		UserID:        userID,
-		Scopes:        authReq.Scopes,
+		Scopes:        append([]string(nil), authReq.Scopes...),
 		ResponseType:  authReq.ResponseType,
 		ResponseMode:  authReq.ResponseMode,
 		Nonce:         authReq.Nonce,
@@ -164,58 +128,19 @@ func authRequestToInternal(authReq *oidc.AuthRequest, userID string) *AuthReques
 	}
 }
 
+// OIDCCodeChallenge stores the PKCE challenge.
 type OIDCCodeChallenge struct {
 	Challenge string
 	Method    string
 }
 
+// CodeChallengeToOIDC converts only S256 challenges; anything else is rejected.
 func CodeChallengeToOIDC(challenge *OIDCCodeChallenge) *oidc.CodeChallenge {
-	if challenge == nil {
+	if challenge == nil || challenge.Method != "S256" || challenge.Challenge == "" {
 		return nil
-	}
-	challengeMethod := oidc.CodeChallengeMethodPlain
-	if challenge.Method == "S256" {
-		challengeMethod = oidc.CodeChallengeMethodS256
 	}
 	return &oidc.CodeChallenge{
 		Challenge: challenge.Challenge,
-		Method:    challengeMethod,
+		Method:    oidc.CodeChallengeMethodS256,
 	}
-}
-
-// RefreshTokenRequestFromBusiness will simply wrap the storage RefreshToken to implement the op.RefreshTokenRequest interface
-func RefreshTokenRequestFromBusiness(token *RefreshToken) op.RefreshTokenRequest {
-	return &RefreshTokenRequest{token}
-}
-
-type RefreshTokenRequest struct {
-	*RefreshToken
-}
-
-func (r *RefreshTokenRequest) GetAMR() []string {
-	return r.AMR
-}
-
-func (r *RefreshTokenRequest) GetAudience() []string {
-	return r.Audience
-}
-
-func (r *RefreshTokenRequest) GetAuthTime() time.Time {
-	return r.AuthTime
-}
-
-func (r *RefreshTokenRequest) GetClientID() string {
-	return r.ApplicationID
-}
-
-func (r *RefreshTokenRequest) GetScopes() []string {
-	return r.Scopes
-}
-
-func (r *RefreshTokenRequest) GetSubject() string {
-	return r.UserID
-}
-
-func (r *RefreshTokenRequest) SetCurrentScopes(scopes []string) {
-	r.Scopes = scopes
 }

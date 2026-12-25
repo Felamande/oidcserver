@@ -2,24 +2,12 @@ package storage
 
 import "time"
 
+// Token is an in-memory opaque bearer access token record.
 type Token struct {
-	ID             string
-	ApplicationID  string
-	Subject        string
-	RefreshTokenID string
-	Audience       []string
-	Expiration     time.Time
-	Scopes         []string
-}
-
-type RefreshToken struct {
 	ID            string
-	Token         string
-	AuthTime      time.Time
-	AMR           []string
-	Audience      []string
-	UserID        string
 	ApplicationID string
+	Subject       string
+	Audience      []string
 	Expiration    time.Time
 	Scopes        []string
 }
